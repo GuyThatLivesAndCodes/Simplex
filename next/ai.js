@@ -546,6 +546,7 @@ async function runTurn(s) {
   const sys = [toolsPrompt({ mode: mode(), history, memoryOn: memOn, level }), (s.tuning.system || '').trim()].filter(Boolean).join('\n\n');
   const repaint = () => { if (s === S) paintThread(); };
   let nudged = false;
+  const sig = s.abort.signal;
   for (let step = 0; step < MAX_STEPS; step++) {
     const idx = s.messages.push({ role: 'assistant', content: '' }) - 1;
     s.streamIdx = idx; repaint();
@@ -580,7 +581,7 @@ async function runTurn(s) {
     s.streamIdx = -1;
     setStatus(s, 'running', calls.length === 1 ? 'Using a tool' : `Using ${calls.length} tools`);
     const results = await runTools(s, idx, calls);
-    if (!s.abort || s.abort.signal.aborted) return;
+    if (sig.aborted) return;
     const left = MAX_STEPS - step - 1;
     s.messages.push({ role: 'user', content: 'TOOL_RESULTS\n' + results.join('\n\n') + (left <= 2 ? `\n\n(${left} tool round${left === 1 ? '' : 's'} left in this turn — wrap up soon.)` : ''), toolResult: true });
   }
@@ -603,10 +604,11 @@ const capResult = t => (t.length <= RESULT_CAP ? t : t.slice(0, RESULT_CAP) + `\
    for approval when the mode says so) — both lanes run side by side */
 async function runTools(s, idx, calls) {
   const m = s.messages[idx];
+  const stop = s.abort.signal;   // this turn's own: s.abort is cleared when it ends
   m.tools = calls.map(c => ({ name: c.tool, args: c.args, status: 'running' }));
   paintMsg(idx, s);
   const ctx = {
-    chatId: s.id, signal: s.abort.signal,
+    chatId: s.id, signal: stop,
     memory: { list: () => memory.list().map(x => ({ id: x.id, text: x.text })), add: memory.add, remove: memory.remove },
     artifacts: { create: a => createArtifact(a, idx, s), update: a => updateArtifact(a, s) },
   };
@@ -614,6 +616,8 @@ async function runTools(s, idx, calls) {
   let waiting = 0;
   const runOne = async (c, k) => {
     const rec = m.tools[k];
+    const stopped = () => { rec.status = 'denied'; results[k] = `[${c.tool}] Stopped by the user before it ran.`; paintMsg(idx, s); };
+    if (stop.aborted) return stopped();   // Stop also calls off the changes still waiting their turn
     const tool = TOOLS[c.tool];
     const fail = (err, text) => { rec.status = 'error'; rec.err = err; results[k] = `[${c.tool}] Error: ${text}`; paintMsg(idx, s); };
     if (c.tool === '_bad_json') return fail('malformed call', 'that tool_use block was not valid JSON. Use {"tool": "name", "args": {...}}.');
@@ -624,10 +628,11 @@ async function runTools(s, idx, calls) {
       waiting++; setStatus(s, 'waiting', 'Waiting for your OK');
       const d = await new Promise(res => s.approvals.set(`${idx}:${k}`, res));
       s.approvals.delete(`${idx}:${k}`);
-      if (--waiting === 0 && s.abort && !s.abort.signal.aborted) setStatus(s, 'running', 'Using tools');
+      if (--waiting === 0 && !stop.aborted) setStatus(s, 'running', 'Using tools');
       if (d === 'chat') s.chatAllow = true;
       delete rec.ask;
-      if (d === 'deny' || !s.abort || s.abort.signal.aborted) { rec.status = 'denied'; results[k] = `[${c.tool}] The user DENIED this action. Don't retry it; continue without it or ask them what they'd like.`; paintMsg(idx, s); return; }
+      if (stop.aborted) return stopped();
+      if (d === 'deny') { rec.status = 'denied'; results[k] = `[${c.tool}] The user DENIED this action. Don't retry it; continue without it or ask them what they'd like.`; paintMsg(idx, s); return; }
       rec.status = 'running'; paintMsg(idx, s);
     }
     try {

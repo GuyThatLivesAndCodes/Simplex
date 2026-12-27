@@ -213,9 +213,17 @@ function wireItems(box, d) {
     else itemMenu(id, { x: e.clientX, y: e.clientY });
   });
   // long-press selects on touch
+  // the click a long press ends with is swallowed: it would undo the selection, or press a
+  // button of the selection bar that has just appeared under the finger
   let lp = null;
+  const eatClick = () => {
+    const eat = e => { e.preventDefault(); e.stopPropagation(); };
+    window.addEventListener('click', eat, { capture: true, once: true });
+    setTimeout(() => window.removeEventListener('click', eat, true), 400);
+  };
+  box.addEventListener('pointercancel', () => { clearTimeout(lp); lp = null; });   // the browser took over (scrolling)
   box.addEventListener('pointerdown', e => { if (e.pointerType !== 'touch') return; const id = idOf(e.target); if (!id) return; lp = setTimeout(() => { toggle(id); anchor = id; lp = 'fired'; navigator.vibrate && navigator.vibrate(10); }, 450); });
-  box.addEventListener('pointerup', e => { if (lp === 'fired') { e.preventDefault(); } clearTimeout(lp); lp = null; });
+  box.addEventListener('pointerup', e => { if (lp === 'fired') { e.preventDefault(); eatClick(); } clearTimeout(lp); lp = null; });
   box.addEventListener('pointermove', () => { if (lp && lp !== 'fired') { clearTimeout(lp); lp = null; } });
 }
 

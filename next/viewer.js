@@ -53,6 +53,7 @@ export function closeViewer(immediate) {
 }
 const $media = r => [...r.querySelectorAll('video, audio')];
 export const viewerOpen = () => !!V;
+export const viewerDirty = () => !!(V && V.dirty);
 
 function step(d) {
   if (!V || V.list.length < 2) return;
@@ -109,7 +110,11 @@ function head(f) {
     const a = b.dataset.v, cur = store.byId(f.id) || f;
     if (a === 'close') requestClose();
     else if (a === 'dl') queueDownload(f.id);
-    else if (a === 'star') { await store.setStar(f.id, !cur.starred); b.classList.toggle('on', !cur.starred); animate(b, [{ transform: 'scale(1.35)' }, { transform: 'none' }], { duration: 420, easing: SPRING }); }
+    else if (a === 'star') {
+      const on = !cur.starred;   // read first: setStar changes this same row
+      try { await store.setStar(f.id, on); } catch (ex) { return toast(ex.message, { bad: true }); }
+      b.classList.toggle('on', on); animate(b, [{ transform: 'scale(1.35)' }, { transform: 'none' }], { duration: 420, easing: SPRING });
+    }
     else if (a === 'more') menu(viewerMenu(f), b);
   };
 }
@@ -125,7 +130,18 @@ function viewerMenu(f) {
     { label: 'Rename', ic: 'pencil', run: () => renameItem(f.id).then(() => { const n = store.byId(f.id); if (n && V) { V.list[V.idx] = n; head(n); } }) },
     { label: 'Open in classic', ic: 'swap', run: () => openClassic('/database/file/' + f.id) },
     '-',
-    { label: 'Move to Trash', ic: 'trash', danger: true, run: async () => { await store.trash([f.id]); toast('Moved to Trash', { ic: 'trash', action: 'Undo', onAction: () => store.restore([f.id]) }); V.list.splice(V.idx, 1); if (!V.list.length) requestClose(); else { V.idx %= V.list.length; show(); } } },
+    { label: 'Move to Trash', ic: 'trash', danger: true, run: async () => {
+      const v = V;
+      try { await store.trash([f.id]); } catch (ex) { return toast(ex.message, { bad: true }); }
+      toast('Moved to Trash', { ic: 'trash', action: 'Undo', onAction: () => store.restore([f.id]) });
+      const at = V && V === v ? V.list.findIndex(x => x.id === f.id) : -1;   // closed or moved on meanwhile?
+      if (at < 0) return;
+      const showing = at === V.idx;
+      V.list = V.list.filter(x => x.id !== f.id);
+      if (!V.list.length) return requestClose();
+      if (at < V.idx) V.idx--;
+      if (showing) { V.idx %= V.list.length; show(); }
+    } },
   ].filter(Boolean);
 }
 

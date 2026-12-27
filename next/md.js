@@ -82,17 +82,20 @@ function list(lines, start) {
 
 /* inline: escape first, then add markup on the escaped text */
 function inline(s) {
-  const codes = [];
-  let t = esc(s).replace(/`([^`]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  const codes = [], links = [];
+  // finished <a> tags are set aside, so the _ and * in an address aren't read as emphasis
+  const open = url => { links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">`); return `\u0001${links.length - 1}\u0001`; };
+  const bare = url => { links.push(url); return `\u0001${links.length - 1}\u0001`; };
+  let t = esc(String(s).replace(/[\u0000\u0001]/g, '')).replace(/`([^`]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
   t = t
-    .replace(/\[([^\]]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/g, (_, txt, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${txt}</a>`)
-    .replace(/(^|[\s(])((?:https?:\/\/)[^\s<)]+)/g, (_, pre, url) => `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`)
+    .replace(/\[([^\]]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/g, (_, txt, url) => `${open(url)}${txt}</a>`)
+    .replace(/(^|[\s(])((?:https?:\/\/)[^\s<)]+)/g, (_, pre, url) => `${pre}${open(url)}${bare(url)}</a>`)
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/__([^_]+)__/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
     .replace(/(^|[^\w_])_([^_\s][^_]*)_(?!\w)/g, '$1<em>$2</em>')
     .replace(/~~([^~]+)~~/g, '<del>$1</del>');
-  return t.replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[n]}</code>`);
+  return t.replace(/\u0001(\d+)\u0001/g, (_, n) => links[n]).replace(/\u0000(\d+)\u0000/g, (_, n) => `<code>${codes[n]}</code>`);
 }
 
 /* wire Copy buttons on code blocks inside `root` */

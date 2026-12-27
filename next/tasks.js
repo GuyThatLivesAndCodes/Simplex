@@ -128,11 +128,12 @@ export function toggle(force) {
 function pulseFab() { ensureUi(); paint(); if (!fab.hidden) animate(fab, [{ transform: 'scale(1)' }, { transform: 'scale(1.18)' }, { transform: 'scale(1)' }], { duration: 500, easing: SPRING }); }
 /* when everything is finished, the button lingers briefly then tucks away (if the panel is closed) */
 let settleTimer = null;
-function settle() { clearTimeout(settleTimer); settleTimer = setTimeout(() => { if (!active().length && !open) paint(); }, 4000); }
+const DONE_MS = 5000;   // how long a finished task keeps the button up
+function settle() { clearTimeout(settleTimer); settleTimer = setTimeout(() => { if (!active().length && !open) paint(); }, DONE_MS + 100); }
 
 function paint() {
   ensureUi();
-  const act = active(), done = tasks.filter(t => t.state === 'done' && Date.now() - t.finished < 5000);
+  const act = active(), done = tasks.filter(t => t.state === 'done' && Date.now() - t.finished < DONE_MS);
   const show = act.length > 0 || open || done.length > 0 || tasks.some(t => t.state === 'failed');
   fab.hidden = !show;
   const n = act.length;
@@ -218,4 +219,6 @@ function wirePanel(p) {
 }
 
 /* leaving the page with work in flight would lose it */
-window.addEventListener('beforeunload', e => { if (active().some(t => ['upload', 'download', 'convert', 'ai'].includes(t.kind))) { e.preventDefault(); e.returnValue = ''; } });
+let leaving = false;
+export function allowLeave() { leaving = true; }   // signing out: the work can't go on without the session anyway
+window.addEventListener('beforeunload', e => { if (!leaving && active().some(t => ['upload', 'download', 'convert', 'ai'].includes(t.kind))) { e.preventDefault(); e.returnValue = ''; } });

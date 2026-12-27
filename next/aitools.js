@@ -250,7 +250,7 @@ export const TOOLS = {
         for (const e of a.edits) {
           if (!e || typeof e.find !== 'string' || !e.find) throw new Error('each edit needs "find"');
           if (!next.includes(e.find)) throw new Error(`couldn't find this text in ${f.name}: ${e.find.slice(0, 80)}`);
-          next = e.all ? next.split(e.find).join(String(e.replace ?? '')) : next.replace(e.find, String(e.replace ?? ''));
+          next = e.all ? next.split(e.find).join(String(e.replace ?? '')) : next.replace(e.find, () => String(e.replace ?? ''));   // a function, so $& or $1 in code stays as written
         }
       } else if (a.append != null) next = (await store.fetchText(f)) + String(a.append);
       else if (a.content != null) next = String(a.content);

@@ -522,9 +522,10 @@ async function chatStream({ id, store, messages, system, maxTokens, temperature,
 
   // parse the SSE delta stream (OpenAI shape) -> plain text deltas
   let buf = '';
+  const dec = new TextDecoder();   // stateful: a character can be split between two chunks
   for await (const chunk of r.body) {
     if (signal && signal.aborted) break;
-    buf += Buffer.from(chunk).toString('utf8');
+    buf += dec.decode(chunk, { stream: true });
     const lines = buf.split('\n'); buf = lines.pop() ?? '';
     for (const line of lines) {
       const data = line.replace(/^data: ?/, '').trim();
@@ -666,9 +667,10 @@ async function labStream(id, store, body, { signal, onStage, onChunk } = {}) {
   });
   if (!r.ok) throw new Error(`model ${r.status}: ${labErrText(await r.text().catch(() => ''))}`);
   let buf = '';
+  const dec = new TextDecoder();   // stateful: a character can be split between two chunks
   for await (const chunk of r.body) {
     if (signal && signal.aborted) break;
-    buf += Buffer.from(chunk).toString('utf8');
+    buf += dec.decode(chunk, { stream: true });
     const lines = buf.split('\n'); buf = lines.pop() ?? '';
     for (const line of lines) {
       const data = line.replace(/^data: ?/, '').trim();
