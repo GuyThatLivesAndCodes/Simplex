@@ -230,7 +230,7 @@ function encryptBlobStream(inp, size, destPath, keys) {
 
     const cipherA = crypto.createCipheriv('aes-256-ctr', picked.k.ctr1, iv);
     const cipherB = crypto.createCipheriv('aes-256-ctr', picked.k.ctr2, ivB_from(iv));
-    const out = fs.createWriteStream(destPath);
+    const out = fs.createWriteStream(destPath, { highWaterMark: 4 * 1024 * 1024 });   // few large writes: 64KB ones crawl on a busy disk
     out.write(header);
     pipeline(inp, cipherA, cipherB, out, (err) => err ? reject(err) : resolve(size));
   });
@@ -240,7 +240,7 @@ function encryptBlobStream(inp, size, destPath, keys) {
 function encryptBlob(srcPath, destPath, keys) {
   let size;
   try { size = fs.statSync(srcPath).size; } catch (e) { return Promise.reject(e); }
-  return encryptBlobStream(fs.createReadStream(srcPath), size, destPath, keys);
+  return encryptBlobStream(fs.createReadStream(srcPath, { highWaterMark: 1024 * 1024 }), size, destPath, keys);
 }
 
 /* re-encrypt an existing encrypted blob under the newest keys (v1 -> v2),
