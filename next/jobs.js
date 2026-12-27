@@ -75,18 +75,32 @@ export function queueConvert(f, tool, format, output = 'save') {
   });
   toast(`Converting to ${format.toUpperCase()} — added to the queue`, { ic: 'swap', action: 'View', onAction: () => toggleActivity(true) });
 }
+const wait = (ms, signal) => new Promise(done => { const t = setTimeout(done, ms); if (signal) signal.addEventListener('abort', () => { clearTimeout(t); done(); }, { once: true }); });
+const POLL_GIVE_UP = 90000;   // how long the server may be unreachable before the task counts as failed
+/* The server answers at once with a job id and converts in the background, so a long
+   video is never tied to one silent request (Cloudflare cuts those off after ~2 min). */
 async function runConvert(f, tool, format, output, { signal, progress }) {
   progress(null, 'Starting');
-  // the server reports progress per account (one conversion at a time), so poll it
-  const poll = setInterval(async () => {
-    try { const p = await api('/api/tools/progress', { timeout: 5000 }); if (p.active) progress(p.pct == null ? null : p.pct / 100, p.phase === 'saving' ? 'Saving to vault' : 'Converting'); } catch (e) {}
-  }, 1200);
-  try {
-    const r = await api('/api/tools/convert', { method: 'POST', json: { fileId: f.id, tool, format, output }, signal, timeout: 21 * 60000 });
-    if (r && r.file) store.added(r.file);
-    store.refreshUsage();
-    return r && r.file;
-  } finally { clearInterval(poll); }
+  const { jobId } = await api('/api/tools/convert', { method: 'POST', json: { fileId: f.id, tool, format, output, async: true }, timeout: 60000 });
+  const url = '/api/tools/jobs/' + jobId;
+  let lastOk = Date.now();
+  for (;;) {
+    if (signal.aborted) { api(url, { method: 'DELETE' }).catch(() => {}); throw new DOMException('Cancelled', 'AbortError'); }
+    let j = null;
+    try { j = await api(url, { timeout: 15000 }); lastOk = Date.now(); }
+    catch (e) {
+      // a dropped poll doesn't stop the job: keep asking unless the answer is final
+      if ((e.status >= 400 && e.status < 500 && e.status !== 429) || Date.now() - lastOk > POLL_GIVE_UP) throw e;
+      progress(null, 'Reconnecting');
+    }
+    if (j && j.status === 'running') progress(j.pct == null ? null : j.pct / 100, j.phase === 'saving' ? 'Saving to vault' : j.phase === 'starting' ? 'Preparing' : 'Converting');
+    else if (j && j.status === 'done') {
+      if (j.file) store.added(j.file);
+      store.refreshUsage();
+      return j.file;
+    } else if (j) throw new Error(j.error || 'Conversion failed');
+    await wait(1200, signal);
+  }
 }
 
 /* ---------------- AI image edit ---------------- */

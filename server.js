@@ -33,6 +33,7 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const crypto = require('crypto');
 const os = require('os');
+const { EventEmitter } = require('events');
 const { pipeline } = require('stream');
 const { spawn } = require('child_process');   // spawnSync intentionally NOT used — it blocks the event loop (see probeProcess)
 const express = require('express');
@@ -10962,11 +10963,14 @@ let _ffmpegOk = null;
 let _ffmpegProbe = null;   // in-flight probe promise (de-dupe concurrent first-calls)
 async function ffmpegAvailable() {
   if (_ffmpegOk !== null) return _ffmpegOk;
-  if (!_ffmpegProbe) _ffmpegProbe = probeProcess(FFMPEG, ['-version']).then(r => { _ffmpegOk = r.ok; _ffmpegProbe = null; return r.ok; });
+  if (!_ffmpegProbe) _ffmpegProbe = probeProcess(FFMPEG, ['-version'], { timeoutMs: 20000 }).then(r => {
+    if (r.ok) _ffmpegOk = true;   // never cache a failure: one slow (AV-scanned) start would disable the tools until a restart
+    _ffmpegProbe = null; return r.ok;
+  });
   return _ffmpegProbe;
 }
 
-const TOOL_TIMEOUT_MS = 20 * 60_000;          // 20 min per job (sources come from the vault and can be large)
+const TOOL_TIMEOUT_MS = 3 * 3600_000;         // 3 h per job: detached jobs aren't tied to a request, and long videos need it
 const TOOL_MAX_GLOBAL = 3, TOOL_MAX_PER_ACCT = 1;
 let _toolJobs = 0; const _toolJobsByAcct = new Map();
 /* live conversion progress per account (cap is 1 job/acct, so accountId is the key).
@@ -10974,6 +10978,66 @@ let _toolJobs = 0; const _toolJobsByAcct = new Map();
 const _toolProgress = new Map();
 function setToolProgress(acctId, o) { _toolProgress.set(acctId, { ...(o || {}), updated: Date.now() }); }
 function clearToolProgress(acctId) { _toolProgress.delete(acctId); }
+/* DETACHED tool jobs. A conversion sends no bytes until it is finished, and
+   Cloudflare drops any request whose origin stays silent for 125 s (error 524).
+   That closed the response, which killed ffmpeg: every conversion longer than
+   about two minutes failed part-way. With { async: true } the route answers
+   { jobId } at once and the handler runs against a stand-in response whose
+   outcome the client polls from GET /api/tools/jobs/:id. Without the flag (a tab
+   still running older client code) the handler behaves as it always did. */
+const TOOL_JOB_TTL_MS = 30 * 60_000;          // finished jobs (and undownloaded results) stay available this long
+const toolJobs = new Map();                   // jobId -> { id, accountId, status, code, body, file, res, finished }
+function sweepToolJobs() {
+  const cutoff = Date.now() - TOOL_JOB_TTL_MS;
+  for (const [id, j] of toolJobs) if (j.finished && j.finished < cutoff) { if (j.file) j.file.cleanup(); toolJobs.delete(id); }
+}
+setInterval(sweepToolJobs, 5 * 60_000).unref();
+
+/* the subset of a response the tool handlers use; 'close' before an answer = cancelled */
+class JobResponse extends EventEmitter {
+  constructor(job) { super(); this.job = job; this.statusCode = 200; this.headersSent = false; this.writableEnded = false; this.destroyed = false; }
+  status(code) { this.statusCode = code; return this; }
+  json(body) {
+    if (this.headersSent) return this;
+    this.headersSent = this.writableEnded = true;
+    const j = this.job;
+    if (j.status === 'running') Object.assign(j, { status: this.statusCode < 400 ? 'done' : 'error', code: this.statusCode, body, finished: Date.now() });
+    return this;
+  }
+  /* output 'download': keep the finished file for GET /api/tools/jobs/:id/file */
+  offerFile(file, body) {
+    if (this.job.status !== 'running') return file.cleanup();
+    this.job.file = file; this.json(body);
+  }
+  cancel() { if (this.writableEnded || this.destroyed) return; this.destroyed = true; this.emit('close'); }
+}
+function detachable(handler) {
+  return (req, res) => {
+    if (!(req.body && req.body.async === true)) return handler(req, res);
+    const job = { id: 'tj' + crypto.randomBytes(12).toString('hex'), accountId: req.accountId, status: 'running', code: 0, body: null, file: null, finished: 0 };
+    job.res = new JobResponse(job);
+    toolJobs.set(job.id, job);
+    res.json({ ok: true, jobId: job.id });
+    handler(req, job.res);   // handlers catch their own errors and answer through job.res
+  };
+}
+function ownToolJob(req, res) {
+  const j = toolJobs.get(req.params.id);
+  if (j && j.accountId === req.accountId) return j;
+  res.status(404).json({ error: 'the server restarted while this was running — try again', code: 'JOB_GONE' });
+  return null;
+}
+/* keep the machine responsive while ffmpeg uses every core */
+function lowerPriority(child) { try { if (child.pid) os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch (e) {} }
+/* the most useful line of ffmpeg's stderr: its LAST lines are generic
+   ("Conversion failed!"), the cause is usually the first complaint above them */
+function ffmpegError(stderr, fallback) {
+  const lines = stderr.split(/[\r\n]+/).map(l => l.trim()).filter(l => l && !/^(frame|size)=/.test(l));
+  const hit = lines.find(l => /error|invalid|unsupported|not supported|unspecified|no space|not divisible|does not contain|failed/i.test(l) && !/^(Conversion failed|Error (while|opening|initializing|sending))/i.test(l));
+  return (hit || lines.pop() || fallback).replace(/^(\[[^\]]*\]\s*)+/, '').slice(0, 200);
+}
+const STDERR_KEEP = 16000;   // keep the tail, where ffmpeg reports what went wrong
+
 /* parse the seconds elapsed from ffmpeg's stderr "time=HH:MM:SS.ss" tokens */
 function ffmpegTimeSecs(chunk) {
   let secs = null, m, re = /time=(\d+):(\d+):(\d+(?:\.\d+)?)/g;
@@ -10990,7 +11054,21 @@ const VIDEO_MIME = { mp4: 'video/mp4', ts: 'video/mp2t', mkv: 'video/x-matroska'
 const IMAGE_MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff', exr: 'image/x-exr' };
 const AUDIO_BITRATE = { '320': '320k', '192': '192k', '128': '128k', '96': '96k' };
 const lossless = (fmt) => fmt === 'wav' || fmt === 'flac';
-const audioArgs = (fmt, preset) => { const a = ['-c:a', AUDIO_CODEC[fmt]]; if (!lossless(fmt)) a.push('-b:a', AUDIO_BITRATE[preset] || '192k'); return a; };
+// libvorbis refuses many bitrate + sample-rate + channel combinations (8 kHz phone
+// audio, 96 kHz hi-res, 5.1), so it gets the matching quality level instead.
+const VORBIS_QUALITY = { '320': '9', '192': '6', '128': '4', '96': '2' };
+// libopus rejects the "side" 5.1 layout that AC-3 and most movie files use.
+const OPUS_LAYOUT = ['-af', 'aformat=channel_layouts=7.1|5.1|stereo|mono'];
+const audioArgs = (fmt, preset) => {
+  const a = ['-c:a', AUDIO_CODEC[fmt]];
+  if (fmt === 'ogg') a.push('-q:a', VORBIS_QUALITY[preset] || '6');
+  else if (!lossless(fmt)) a.push('-b:a', AUDIO_BITRATE[preset] || '192k');
+  if (fmt === 'opus') a.push(...OPUS_LAYOUT);
+  return a;
+};
+// 8-bit 4:2:0 with even dimensions: the only H.264 flavour browsers and phones all
+// play (iPhone HEVC is 10-bit; screen recordings are often 4:4:4 or odd-sized).
+const PLAYABLE = ['-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-pix_fmt', 'yuv420p'];
 
 const TOOL_SPECS = {
   'video-to-audio': {
@@ -11004,12 +11082,12 @@ const TOOL_SPECS = {
   'video-convert': {
     accept: VIDEO_EXTS, targets: ['mp4', 'ts', 'mkv', 'webm', 'mov', 'avi'], mime: (f) => VIDEO_MIME[f],
     build: (i, o, { format }) => format === 'webm'
-      ? ['-i', i, '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '34', '-c:a', 'libopus', '-y', o]
-      : ['-i', i, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '192k', '-y', o],
+      ? ['-i', i, ...PLAYABLE, '-c:v', 'libvpx-vp9', '-deadline', 'good', '-cpu-used', '4', '-row-mt', '1', '-b:v', '0', '-crf', '34', '-c:a', 'libopus', ...OPUS_LAYOUT, '-y', o]
+      : ['-i', i, ...PLAYABLE, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '192k', ...(format === 'mp4' || format === 'mov' ? ['-movflags', '+faststart'] : []), '-y', o],
   },
   'video-compress': {
     accept: VIDEO_EXTS, targets: ['mp4'], mime: () => 'video/mp4', sizeMode: 'video',
-    build: (i, o, { vBitrate, aBitrate }) => ['-i', i, '-c:v', 'libx264', '-preset', 'medium', '-b:v', vBitrate + 'k', '-maxrate', Math.round(vBitrate * 1.3) + 'k', '-bufsize', (vBitrate * 2) + 'k', '-c:a', 'aac', '-b:a', aBitrate + 'k', '-movflags', '+faststart', '-y', o],
+    build: (i, o, { vBitrate, aBitrate }) => ['-i', i, ...PLAYABLE, '-c:v', 'libx264', '-preset', 'medium', '-b:v', vBitrate + 'k', '-maxrate', Math.round(vBitrate * 1.3) + 'k', '-bufsize', (vBitrate * 2) + 'k', '-c:a', 'aac', '-b:a', aBitrate + 'k', '-movflags', '+faststart', '-y', o],
   },
   'audio-compress': {
     accept: AUDIO_EXTS, targets: ['mp3'], mime: () => 'audio/mpeg', sizeMode: 'audio',
@@ -11021,8 +11099,8 @@ const TOOL_SPECS = {
   'image-convert': {
     accept: IMAGE_EXTS, targets: ['png', 'jpg', 'webp', 'tiff', 'exr', 'bmp'], mime: (f) => IMAGE_MIME[f] || 'application/octet-stream',
     build: (i, o, { format }) => format === 'exr'
-      ? ['-i', i, '-c:v', 'exr', '-y', o]
-      : ['-i', i, '-frames:v', '1', '-y', o],
+      ? ['-i', i, '-frames:v', '1', '-update', '1', '-c:v', 'exr', '-y', o]
+      : ['-i', i, '-frames:v', '1', '-update', '1', '-y', o],
   },
 };
 
@@ -11041,6 +11119,17 @@ async function ffprobeDims(p) {
   if (!m) return null;
   const w = parseInt(m[1], 10), h = parseInt(m[2], 10);
   return (w > 0 && h > 0) ? { w, h } : null;
+}
+/* does the file have an audio track? null = couldn't tell (let ffmpeg decide) */
+async function ffprobeHasAudio(p) {
+  const r = await probeProcess('ffprobe', ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', p]);
+  return r.ok ? /\d/.test(r.stdout) : null;
+}
+/* an animated WebP has an ANIM chunk right after its VP8X header */
+async function isAnimatedWebp(p) {
+  const fh = await fsp.open(p, 'r');
+  try { const b = Buffer.alloc(64); await fh.read(b, 0, 64, 0); return b.toString('latin1', 8, 16) === 'WEBPVP8X' && (b[20] & 2) !== 0; }
+  finally { await fh.close(); }
 }
 /* turn a target size (bytes) + duration into kbps, split across video/audio.
    Single-pass + maxrate gets close to the target; the result reports the real size. */
@@ -11062,15 +11151,40 @@ app.get('/api/tools/progress', (req, res) => {
   res.json(p ? { active: true, pct: p.pct == null ? null : p.pct, phase: p.phase || 'processing' } : { active: false });
 });
 
+/* one detached job: poll it, cancel it, or fetch a 'download' result */
+app.get('/api/tools/jobs/:id', (req, res) => {
+  const j = ownToolJob(req, res); if (!j) return;
+  if (j.status !== 'running') return res.json({ id: j.id, status: j.status, code: j.code, ...(j.body || {}) });
+  const p = _toolProgress.get(req.accountId);
+  res.json({ id: j.id, status: 'running', pct: p && p.pct != null ? p.pct : null, phase: (p && p.phase) || 'starting' });
+});
+app.delete('/api/tools/jobs/:id', (req, res) => {
+  const j = ownToolJob(req, res); if (!j) return;
+  if (j.status === 'running') {
+    Object.assign(j, { status: 'cancelled', code: 499, body: { error: 'cancelled' }, finished: Date.now() });
+    j.res.cancel();
+  }
+  res.json({ ok: true });
+});
+app.get('/api/tools/jobs/:id/file', (req, res) => {
+  const j = ownToolJob(req, res); if (!j) return;
+  if (!j.file) return res.status(404).json({ error: 'this job has no file to download' });
+  const { file } = j;
+  res.type(file.mime);
+  res.setHeader('X-Output-Size', String(file.size));
+  // kept until the sweep, so an interrupted download can be fetched again
+  res.download(file.path, file.name, (e) => { if (e && !res.headersSent) res.status(500).json({ error: 'could not read the converted file' }); });
+});
+
 /* Convert/compress a file that's ALREADY in the vault (no multipart upload — this
    sidesteps Cloudflare's ~100 MB request cap; big files get into the vault via the
    chunked uploader). The source blob is decrypted to a temp file, ffmpeg runs, and
    the result is streamed back for download OR re-encrypted into the vault as a new
    file / in place of the original. JSON body:
-     { fileId, tool, format, preset?, mode?, value?, output: 'download'|'save'|'replace' } */
-app.post('/api/tools/convert', async (req, res) => {
+     { fileId, tool, format, preset?, mode?, value?, output: 'download'|'save'|'replace', async?: true (see detachable) } */
+app.post('/api/tools/convert', detachable(async (req, res) => {
   const jobDir = path.join(TOOLS_DIR, 't' + crypto.randomBytes(6).toString('hex'));
-  const cleanup = () => { try { fs.rmSync(jobDir, { recursive: true, force: true }); } catch (e) {} };
+  const cleanup = () => { release(); fsp.rm(jobDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }).catch(() => {}); };   // retries: Windows holds a just-closed file briefly
   let counted = false;
   const release = () => { if (!counted) return; counted = false; _toolJobs = Math.max(0, _toolJobs - 1); const n = (_toolJobsByAcct.get(req.accountId) || 1) - 1; if (n <= 0) _toolJobsByAcct.delete(req.accountId); else _toolJobsByAcct.set(req.accountId, n); };
   try {
@@ -11099,10 +11213,14 @@ app.post('/api/tools/convert', async (req, res) => {
     if (_toolJobs >= TOOL_MAX_GLOBAL) return res.status(429).json({ error: 'server busy — try again shortly' });
     if (acctN >= TOOL_MAX_PER_ACCT) return res.status(429).json({ error: 'you already have a conversion running' });
 
+    _toolJobs++; _toolJobsByAcct.set(req.accountId, acctN + 1); counted = true;
     await fsp.mkdir(jobDir, { recursive: true });
     const inP = path.join(jobDir, 'in' + (srcExt ? '.' + srcExt : ''));
     await decryptBlobToFile(store.blobPath(row), store.keys, inP);
     let srcSize = row.size || 0; try { srcSize = (await fsp.stat(inP)).size; } catch (e) {}
+
+    if (/^video-to-audio$|^audio-/.test(b.tool) && (await ffprobeHasAudio(inP)) === false) { cleanup(); return res.status(422).json({ error: 'this file has no audio track' }); }
+    if (srcExt === 'webp' && await isAnimatedWebp(inP)) { cleanup(); return res.status(422).json({ error: 'animated WebP pictures can’t be converted yet' }); }
 
     // probe duration once — used both for the compressor bitrate math AND for a
     // live progress percentage (ffmpeg reports elapsed time vs. this total).
@@ -11128,13 +11246,14 @@ app.post('/api/tools/convert', async (req, res) => {
     const outP = path.join(jobDir, 'out.' + format);
     const args = spec.build(inP, outP, buildOpts);
 
-    _toolJobs++; _toolJobsByAcct.set(req.accountId, acctN + 1); counted = true;
     setToolProgress(req.accountId, { pct: dur ? 0 : null, phase: 'processing' });
-    const child = spawn(FFMPEG, args, { windowsHide: true });
+    if (res.destroyed) { clearToolProgress(req.accountId); return cleanup(); }   // cancelled while the source was being prepared
+    const child = spawn(FFMPEG, ['-nostdin', ...args], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    lowerPriority(child);
     let stderr = '';
     child.stderr.on('data', d => {
       const s = d.toString();
-      if (stderr.length < 8000) stderr += s;
+      stderr = (stderr + s).slice(-STDERR_KEEP);
       if (dur) { const t = ffmpegTimeSecs(s); if (t != null) setToolProgress(req.accountId, { pct: Math.max(0, Math.min(99, Math.round(t / dur * 100))), phase: 'processing' }); }
     });
     let timedOut = false, aborted = false;
@@ -11150,7 +11269,7 @@ app.post('/api/tools/convert', async (req, res) => {
         if (code === 0) { try { outStat = await fsp.stat(outP); } catch (e) {} }
         if (code !== 0 || !outStat) {
           clearToolProgress(req.accountId); cleanup();
-          const msg = (stderr.split('\n').filter(Boolean).pop() || 'conversion failed').slice(0, 200);
+          const msg = ffmpegError(stderr, 'conversion failed');
           if (!res.headersSent) res.status(422).json({ error: msg });
           return;
         }
@@ -11160,6 +11279,10 @@ app.post('/api/tools/convert', async (req, res) => {
         if (output === 'download') {
           setToolProgress(req.accountId, { pct: 100, phase: 'download' });
           const safeName = base.replace(/[^\w.\- ]+/g, '_').slice(0, 80) + '.' + format;
+          if (res.offerFile) {
+            clearToolProgress(req.accountId);
+            return res.offerFile({ path: outP, name: safeName, mime: spec.mime(format) || 'application/octet-stream', size: outSize, cleanup }, { ok: true, output: 'download', srcSize, outSize });
+          }
           res.setHeader('Content-Type', spec.mime(format) || 'application/octet-stream');
           res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
           res.setHeader('Content-Length', String(outSize));
@@ -11204,7 +11327,7 @@ app.post('/api/tools/convert', async (req, res) => {
     release(); clearToolProgress(req.accountId); cleanup();
     if (!res.headersSent) res.status(500).json({ error: 'conversion error: ' + (e.message || '') });
   }
-});
+}));
 
 /* ============================================================
    MINI VIDEO EDITOR — server render (POST /api/tools/mve/export)
@@ -11341,9 +11464,9 @@ function mveAudioClipChain(inLabel, c, outLabel) {
   return `${inLabel}${chain.join(',')}${outLabel}`;
 }
 
-app.post('/api/tools/mve/export', async (req, res) => {
+app.post('/api/tools/mve/export', detachable(async (req, res) => {
   const jobDir = path.join(TOOLS_DIR, 'm' + crypto.randomBytes(6).toString('hex'));
-  const cleanup = () => { try { fs.rmSync(jobDir, { recursive: true, force: true }); } catch (e) {} };
+  const cleanup = () => { release(); fsp.rm(jobDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }).catch(() => {}); };   // retries: Windows holds a just-closed file briefly
   let counted = false;
   const release = () => { if (!counted) return; counted = false; _toolJobs = Math.max(0, _toolJobs - 1); const n = (_toolJobsByAcct.get(req.accountId) || 1) - 1; if (n <= 0) _toolJobsByAcct.delete(req.accountId); else _toolJobsByAcct.set(req.accountId, n); };
   try {
@@ -11383,6 +11506,7 @@ app.post('/api/tools/mve/export', async (req, res) => {
     if (_toolJobs >= TOOL_MAX_GLOBAL) return res.status(429).json({ error: 'server busy — try again shortly' });
     if (acctN >= TOOL_MAX_PER_ACCT) return res.status(429).json({ error: 'you already have a job running' });
 
+    _toolJobs++; _toolJobsByAcct.set(req.accountId, acctN + 1); counted = true;
     await fsp.mkdir(jobDir, { recursive: true });
 
     // ---- decrypt each unique source once; map fileId -> ffmpeg input index ----
@@ -11494,13 +11618,14 @@ app.post('/api/tools/mve/export', async (req, res) => {
     args.push('-t', outDur.toFixed(3), '-movflags', '+faststart', '-y', path.join(jobDir, 'out.mp4'));
     const outP = path.join(jobDir, 'out.mp4');
 
-    _toolJobs++; _toolJobsByAcct.set(req.accountId, acctN + 1); counted = true;
     setToolProgress(req.accountId, { pct: 0, phase: 'processing' });
-    const child = spawn(FFMPEG, args, { windowsHide: true });
+    if (res.destroyed) { clearToolProgress(req.accountId); return cleanup(); }   // cancelled while the source was being prepared
+    const child = spawn(FFMPEG, ['-nostdin', ...args], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    lowerPriority(child);
     let stderr = '';
     child.stderr.on('data', d => {
       const s = d.toString();
-      if (stderr.length < 8000) stderr += s;
+      stderr = (stderr + s).slice(-STDERR_KEEP);
       const t = ffmpegTimeSecs(s);
       if (t != null && outDur) setToolProgress(req.accountId, { pct: Math.max(0, Math.min(99, Math.round(t / outDur * 100))), phase: 'processing' });
     });
@@ -11517,7 +11642,7 @@ app.post('/api/tools/mve/export', async (req, res) => {
         if (code === 0) { try { outStat = await fsp.stat(outP); } catch (e) {} }
         if (code !== 0 || !outStat) {
           clearToolProgress(req.accountId); cleanup();
-          const msg = (stderr.split('\n').filter(Boolean).pop() || 'export failed').slice(0, 200);
+          const msg = ffmpegError(stderr, 'export failed');
           if (!res.headersSent) res.status(422).json({ error: msg });
           return;
         }
@@ -11555,7 +11680,7 @@ app.post('/api/tools/mve/export', async (req, res) => {
     release(); clearToolProgress(req.accountId); cleanup();
     if (!res.headersSent) res.status(500).json({ error: 'export error: ' + (e.message || '') });
   }
-});
+}));
 
 /* ---- public share consumption (no auth; scoped to the shared subtree) ---- */
 function shareScope(ref) {

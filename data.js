@@ -541,25 +541,45 @@ async function purgeMetadata(id) {
   }
   return data;
 }
+/* Start a server media job and wait for it. The server answers with a job id at once
+   and works in the background, so a long video is never tied to one silent request
+   (Cloudflare cuts those off after ~2 min). Resolves to the finished job's result. */
+async function runToolJob(path, body, signal, fallback) {
+  const fail = (msg, status) => { const err = new Error(msg || fallback); err.status = status; return err; };
+  const start = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, async: true }) });
+  const first = await start.json().catch(() => ({}));
+  if (!start.ok || !first.jobId) throw fail(first.error, start.status);
+  const url = '/api/tools/jobs/' + first.jobId;
+  let lastOk = Date.now();
+  for (;;) {
+    if (signal && signal.aborted) { fetch(url, { method: 'DELETE' }).catch(() => {}); throw new DOMException('Cancelled', 'AbortError'); }
+    let res = null, job = null;
+    try { res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(15000) }); job = await res.json(); } catch (e) {}
+    if (res && res.ok && job) {
+      lastOk = Date.now();
+      if (job.status === 'done') return { ...job, jobUrl: url };
+      if (job.status !== 'running') throw fail(job.error, job.code);
+    } else if ((res && res.status >= 400 && res.status < 500 && res.status !== 429) || Date.now() - lastOk > 90000) {
+      throw fail(job && job.error, res && res.status);   // a dropped poll alone doesn't stop the job
+    }
+    await new Promise(r => { const t = setTimeout(r, 1000); if (signal) signal.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true }); });
+  }
+}
 /* Convert/compress a file already in the vault (no upload — dodges Cloudflare's
    request cap). output: 'download' returns a Blob; 'save'/'replace' returns the
    resulting vault file record (and updates the local DB cache). */
 async function convertTool({ tool, fileId, format, preset, mode, value, output = 'download', signal }) {
-  const res = await fetch('/api/tools/convert', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-    body: JSON.stringify({ tool, fileId, format, preset, mode, value, output }),
-  });
-  if (!res.ok) { let msg = 'conversion failed'; try { msg = (await res.json()).error || msg; } catch (e) {} const err = new Error(msg); err.status = res.status; throw err; }
-  const ct = res.headers.get('Content-Type') || '';
-  if (ct.includes('application/json')) {
-    const data = await res.json();
+  const data = await runToolJob('/api/tools/convert', { tool, fileId, format, preset, mode, value, output }, signal, 'conversion failed');
+  if (data.output !== 'download') {
     if (data.file && typeof DB !== 'undefined' && DB && DB.files) {
       const i = DB.files.findIndex(f => f.id === data.file.id);
       if (i >= 0) DB.files[i] = data.file; else DB.files.push(data.file);
     }
     return { kind: 'saved', ...data };
   }
-  const outSize = Number(res.headers.get('X-Output-Size')) || null;
+  const res = await fetch(data.jobUrl + '/file', { signal });
+  if (!res.ok) throw new Error('could not download the converted file');
+  const outSize = data.outSize || null;
   return { kind: 'download', blob: await res.blob(), outSize };
 }
 
@@ -606,12 +626,7 @@ function imageTokens() { return apiJSON('/api/ai/image/tokens'); }
    new file; 'replace' (with replaceId) overwrites a previous export. Returns the
    resulting vault file record and updates the local DB cache (like convertTool). */
 async function mveExport({ project, output = 'save', replaceId, signal }) {
-  const res = await fetch('/api/tools/mve/export', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-    body: JSON.stringify({ project, output, replaceId }),
-  });
-  if (!res.ok) { let msg = 'export failed'; try { msg = (await res.json()).error || msg; } catch (e) {} const err = new Error(msg); err.status = res.status; throw err; }
-  const data = await res.json();
+  const data = await runToolJob('/api/tools/mve/export', { project, output, replaceId }, signal, 'export failed');
   if (data.file && typeof DB !== 'undefined' && DB && DB.files) {
     const i = DB.files.findIndex(f => f.id === data.file.id);
     if (i >= 0) DB.files[i] = data.file; else DB.files.push(data.file);
