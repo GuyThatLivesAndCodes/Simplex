@@ -8,6 +8,7 @@ import { addTask, toggle as toggleActivity } from './tasks.js';
 
 const SINGLE_MAX = 90 * 1024 * 1024;   // above this, chunk (Cloudflare caps a request at ~100MB)
 const PARALLEL = 4;
+const STALL_MS = 120000;               // a chunk with no movement for this long is re-sent
 
 export function pickAndUpload(parent) {
   const inp = document.createElement('input');
@@ -92,20 +93,26 @@ function sniff(file) {
   return Promise.resolve(meta);
 }
 
-function xhr(method, url, body, onProgress, signal) {
+/* stallMs: give up (code STALL, so the caller can retry) when no byte has moved for
+   that long. Without it a frozen connection leaves the bar stuck forever. */
+function xhr(method, url, body, onProgress, signal, stallMs) {
   return new Promise((res, rej) => {
     const x = new XMLHttpRequest();
     x.open(method, url); x.withCredentials = true;
     if (!(body instanceof FormData)) x.setRequestHeader('Content-Type', 'application/octet-stream');
-    x.upload.onprogress = e => onProgress && onProgress(e.loaded);
+    let stalled = false, timer = null;
+    const alive = () => { if (stallMs) { clearTimeout(timer); timer = setTimeout(() => { stalled = true; x.abort(); }, stallMs); } };
+    x.onloadend = () => clearTimeout(timer);
+    x.upload.onprogress = e => { alive(); onProgress && onProgress(e.loaded); };
     x.onload = () => {
       let data = null; try { data = JSON.parse(x.responseText); } catch (e) {}
       if (x.status >= 200 && x.status < 300) res(data);
       else { const e = new Error(data && data.code === 'LIMIT' || x.status === 413 ? 'Over your storage limit' : (data && data.error) || `Upload failed (${x.status})`); e.status = x.status; e.code = data && data.code; rej(e); }
     };
     x.onerror = () => rej(Object.assign(new Error('Connection lost'), { code: 'NETWORK' }));
-    x.onabort = () => rej(Object.assign(new Error('Cancelled'), { code: 'ABORT', name: 'AbortError' }));
+    x.onabort = () => rej(stalled ? Object.assign(new Error('Upload stalled'), { code: 'STALL' }) : Object.assign(new Error('Cancelled'), { code: 'ABORT', name: 'AbortError' }));
     if (signal) { if (signal.aborted) return x.abort(); signal.addEventListener('abort', () => x.abort(), { once: true }); }
+    alive();
     x.send(body);
   });
 }
@@ -132,8 +139,10 @@ async function chunked(file, parent, meta, signal, progress) {
       const off = offsets[next++];
       for (let attempt = 0; ; attempt++) {
         try {
-          await xhr('PUT', `/api/uploads/${init.uploadId}?offset=${off}`, file.slice(off, off + size), n => { sent.set(off, n); tick(); }, signal);
-          sent.set(off, Math.min(size, file.size - off)); tick(); break;
+          const len = Math.min(size, file.size - off);
+          const r = await xhr('PUT', `/api/uploads/${init.uploadId}?offset=${off}`, file.slice(off, off + len), n => { sent.set(off, Math.min(n, len)); tick(); }, signal, STALL_MS);
+          if (!r || r.written !== len) throw Object.assign(new Error('Part of the file didn’t arrive'), { code: 'SHORT' });
+          sent.set(off, len); tick(); break;
         } catch (e) {
           if (e.code === 'ABORT' || attempt >= 2) throw e;
           await new Promise(r => setTimeout(r, 800 * (attempt + 1)));   // retry a dropped chunk twice

@@ -33,7 +33,7 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const crypto = require('crypto');
 const os = require('os');
-const { pipeline } = require('stream');
+const { pipeline, Transform } = require('stream');
 const { spawn } = require('child_process');   // spawnSync intentionally NOT used — it blocks the event loop (see probeProcess)
 const express = require('express');
 const multer = require('multer');
@@ -4814,11 +4814,23 @@ app.post('/api/files/:id/purge-metadata', async (req, res) => {
 });
 
 /* ---------- uploads ---------- */
+const UPLOAD_WRITE_BUFFER = 4 * 1024 * 1024;   // per file/chunk being received
+/* like multer.diskStorage, but with a bigger write buffer: its fixed small one means
+   a disk round-trip per 64KB, which crawls when the disk is busy */
+const uploadStorage = {
+  _handleFile(req, file, cb) {
+    req._uploadExt = path.extname(file.originalname || '');
+    const destination = req.store.tmpDir, filename = 'up' + crypto.randomBytes(6).toString('hex') + req._uploadExt;
+    const out = fs.createWriteStream(path.join(destination, filename), { highWaterMark: UPLOAD_WRITE_BUFFER });
+    pipeline(file.stream, out, (err) => {
+      if (err) return fs.unlink(out.path, () => cb(err));
+      cb(null, { destination, filename, path: out.path, size: out.bytesWritten });
+    });
+  },
+  _removeFile(req, file, cb) { fs.unlink(file.path, cb); },
+};
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: (req, file, cb) => cb(null, req.store.tmpDir),
-    filename: (req, file, cb) => { req._uploadExt = path.extname(file.originalname || ''); cb(null, 'up' + crypto.randomBytes(6).toString('hex') + req._uploadExt); },
-  }),
+  storage: uploadStorage,
   limits: { fileSize: 50 * 1e9 },
 });
 
@@ -4983,59 +4995,53 @@ function addRange(sess, start, end) {
 }
 
 /* PUT a chunk at an explicit byte offset. Chunks may arrive in ANY order and in
-   parallel; we seek to the offset and stream the body straight to disk (no full
-   buffering, so 10 concurrent 90MB chunks cost ~KBs of RAM, not ~900MB). */
+   parallel; the body streams straight to disk at its offset (bounded buffering, so
+   10 concurrent chunks cost at most ~40MB of RAM, not ~900MB).
+
+   The write stream owns the fd. The request's 'end' event does NOT mean the bytes
+   are on disk: closing the fd there raced the last write, which lost the chunk's
+   tail while still answering 200, or closed an fd number already reused by another
+   upload, which froze that one. pipeline() calls back only after the last write has
+   landed and the fd is closed, exactly once, on success, error or disconnect.
+   While one write is in flight the next pieces queue and go out as one larger write,
+   so a slow disk (or antivirus) costs far fewer round-trips than one per 64KB. */
 app.put('/api/uploads/:id', (req, res) => {
   const sess = uploads.get(req.params.id);
   if (!sess || sess.accountId !== req.accountId) return res.status(404).json({ error: 'no session' });
   const offset = Number(req.query.offset);
-  if (!Number.isFinite(offset) || offset < 0 || offset > sess.size) return res.status(400).json({ error: 'bad offset' });
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > sess.size) return res.status(400).json({ error: 'bad offset' });
+  const declared = req.headers['content-length'] === undefined ? null : Number(req.headers['content-length']);
+  if (declared !== null && offset + declared > sess.size) return res.status(400).json({ error: 'chunk exceeds declared size' });
   touch(sess);
 
-  let fd, written = 0, aborted = false, done = false;
   const startedAt = Date.now();
-  // inflight is decremented exactly once, on whichever path ends the request —
-  // a leak here would pin the session against the reaper forever.
-  sess.inflight++;
-  const release = () => { if (!done) { done = true; sess.inflight = Math.max(0, sess.inflight - 1); touch(sess); } };
-  const fail = (code, msg) => {
-    aborted = true;
-    if (fd !== undefined) fs.close(fd, () => {});
-    trace(sess, 'chunk-fail', { offset, written, code, msg, ms: Date.now() - startedAt });
-    release();
-    if (!res.headersSent) res.status(code).json({ error: msg });
-  };
-  fs.open(sess.path, 'r+', (err, openedFd) => {
-    if (err) return fail(500, 'open failed');
-    fd = openedFd;
-    req.on('aborted', () => {
-      aborted = true;
-      if (fd !== undefined) fs.close(fd, () => {});
-      trace(sess, 'chunk-aborted', { offset, written, ms: Date.now() - startedAt });
-      release();
-    });
-    req.on('data', (chunk) => {
-      if (aborted) return;
-      req.pause();
+  let seen = 0;
+  sess.inflight++;                               // reap guard; released once, in the callback below
+  const meter = new Transform({
+    transform(chunk, enc, cb) {
       // keep the session alive while the body streams: a slow uplink can spend many
       // minutes inside ONE chunk, and without this the reaper treats it as abandoned
       touch(sess);
-      if (offset + written + chunk.length > sess.size) { fail(400, 'chunk exceeds declared size'); return; }
-      fs.write(fd, chunk, 0, chunk.length, offset + written, (werr, bytes) => {
-        if (werr) return fail(500, 'write failed');
-        written += bytes;
-        req.resume();
-      });
-    });
-    req.on('end', () => {
-      if (aborted) return;
-      fs.close(fd, () => {
-        const received = addRange(sess, offset, offset + written);
-        trace(sess, 'chunk-ok', { offset, written, received, ms: Date.now() - startedAt });
-        release();
-        res.json({ received, offset, written });
-      });
-    });
+      seen += chunk.length;
+      if (offset + seen > sess.size) return cb(Object.assign(new Error('chunk exceeds declared size'), { status: 400 }));
+      cb(null, chunk);
+    },
+  });
+  const out = fs.createWriteStream(sess.path, { flags: 'r+', start: offset, highWaterMark: UPLOAD_WRITE_BUFFER });
+  pipeline(req, meter, out, (err) => {
+    sess.inflight = Math.max(0, sess.inflight - 1);
+    touch(sess);
+    const written = out.bytesWritten, ms = Date.now() - startedAt;
+    if (err) {
+      const gone = req.aborted || err.code === 'ERR_STREAM_PREMATURE_CLOSE';
+      const code = err.status || 500, msg = err.status ? err.message : 'write failed';
+      trace(sess, gone ? 'chunk-aborted' : 'chunk-fail', { offset, written, code, msg: String(err.message || err), ms });
+      if (!res.headersSent && !res.destroyed) res.status(code).json({ error: msg });
+      return;
+    }
+    const received = addRange(sess, offset, offset + written);
+    trace(sess, 'chunk-ok', { offset, written, received, ms });
+    res.json({ received, offset, written });
   });
 });
 app.post('/api/uploads/:id/complete', async (req, res) => {
