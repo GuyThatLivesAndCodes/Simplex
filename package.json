@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node run.js",
     "start:direct": "node server.js",
+    "test:uploads": "node test/upload-chunks.test.js",
     "test:sandbox": "node test/guacd-protocol.test.js && node test/guacd-handshake.test.js && node test/sandbox-build.test.js && node test/sandbox-scratch.test.js"
   },
   "engines": {
