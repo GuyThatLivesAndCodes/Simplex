@@ -457,9 +457,11 @@ export function mountPlayer(f, { kind = 'video', cover, onFail, host, autoResume
   let nextTimer = null;
   function countdownNext() {
     let n = 8;
-    const paint = () => showNote(`Up next: ${upNext.label} — in ${n}s`, false, html`<button class="b sm pri" data-p="nextnow">Play now</button><button class="b sm" data-p="nextcancel">Cancel</button>`, 'next');
+    const label = () => `Up next: ${upNext.label} — in ${n}s`;
+    const paint = () => showNote(label(), false, html`<button class="b sm pri" data-p="nextnow">Play now</button><button class="b sm" data-p="nextcancel">Cancel</button>`, 'next');
     paint(); showControls(true);
-    nextTimer = setInterval(() => { if (destroyed || noteKind !== 'next') return clearInterval(nextTimer); if (--n <= 0) { clearInterval(nextTimer); hideNote(); upNext.go(); } else paint(); }, 1000);
+    const text = note.querySelector('span');
+    nextTimer = setInterval(() => { if (destroyed || noteKind !== 'next') return clearInterval(nextTimer); if (--n <= 0) { clearInterval(nextTimer); hideNote(); upNext.go(); } else text.textContent = label(); }, 1000);
   }
   root.addEventListener('click', e => {
     const b = e.target.closest('[data-p=nextnow], [data-p=nextcancel]'); if (!b) return;

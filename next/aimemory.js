@@ -133,10 +133,20 @@ Reply with ONLY JSON: {"memories":[{"text":"…","category":"about|work|prefs|on
   let out; try { out = json(await complete(memoryModel(models, model), sys, digest.join('\n\n').slice(0, 24000), 1600)); } catch (e) { return null; }
   if (!out || !Array.isArray(out.memories)) return null;
   const fresh = out.memories.filter(x => x && x.text).slice(0, 40);
-  // replace unpinned memories with the synthesized set (pinned stay as they are)
-  for (const m of entries.filter(x => !x.pinned)) { try { await api('/api/ai/memory/' + m.id, { method: 'DELETE' }); } catch (e) {} }
-  entries = entries.filter(x => x.pinned);
-  for (const x of fresh) { try { const m = await api('/api/ai/memory', { method: 'POST', json: { text: tagged(x.text, x.category) } }); entries.push(m); } catch (e) {} }
+  if (!fresh.length) return null;   // an empty answer is a failed one, not "forget everything"
+  // replace unpinned memories with the synthesized set (pinned stay as they are). The new
+  // ones go in first: if that fails partway, the old memory is still complete.
+  const old = entries.filter(x => !x.pinned), added = [];
+  const del = m => api('/api/ai/memory/' + m.id, { method: 'DELETE' });
+  const add = async x => { const m = await api('/api/ai/memory', { method: 'POST', json: { text: tagged(x.text, x.category) } }); entries.push(m); added.push(m); };
+  const drop = async m => { await del(m); entries = entries.filter(x => x.id !== m.id); };
+  try {
+    for (const x of fresh) {
+      try { await add(x); }
+      catch (e) { if (e.status !== 429 || !old.length) throw e; await drop(old.pop()); await add(x); }   // full: make room with one that's being replaced
+    }
+  } catch (e) { for (const m of added) { try { await drop(m); } catch (e2) {} } touch(); changed(); return null; }
+  for (const m of old) { try { await drop(m); } catch (e) {} }
   touch(); changed();
   return fresh.length;
 }

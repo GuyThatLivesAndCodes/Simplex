@@ -11,6 +11,9 @@ document.addEventListener('keydown', e => {
   stack[stack.length - 1]();
 }, true);
 export function pushEsc(fn) { stack.push(fn); return () => { const i = stack.indexOf(fn); if (i >= 0) stack.splice(i, 1); }; }
+/* close every menu, dialog, sheet and palette at once (the session is over) */
+const dialogs = new Set();
+export function closeOverlays() { closeMenu(); closePalette(); closeSheet(); [...dialogs].forEach(close => close()); }
 export const overlayOpen = () => stack.length > 0;
 /* where overlays go: in full screen only the full-screen element is drawn, so a
    menu or dialog opened from a full-screen player must live inside it */
@@ -92,8 +95,9 @@ export function closeMenu() {
 }
 
 /* ---------- dialog ---------- */
-/* dialog({ title, text, ic, tint, body (markup), actions: [{label, kind, run(close, root) → false keeps open}], onMount(root, close) }) */
-export function dialog({ title, text, ic, tint = 't-app', body, actions = [{ label: 'OK', kind: 'pri' }], onMount, wide } = {}) {
+/* dialog({ title, text, ic, tint, body (markup), actions: [{label, kind, run(close, root) → false keeps open}], onMount(root, close), onClose })
+   onClose runs however it goes away (a button, Esc, clicked off) */
+export function dialog({ title, text, ic, tint = 't-app', body, actions = [{ label: 'OK', kind: 'pri' }], onMount, onClose, wide } = {}) {
   const back = document.activeElement;
   const scrim = el('<div class="scrim"></div>');
   const box = el(html`<div class="dlg" role="dialog" aria-modal="true"${wide ? raw(' style="width:min(560px,100%)"') : ''}>
@@ -104,12 +108,12 @@ export function dialog({ title, text, ic, tint = 't-app', body, actions = [{ lab
   scrim.appendChild(box); layer().appendChild(scrim);
   let done = false;
   const close = () => {
-    if (done) return; done = true; pop();
+    if (done) return; done = true; pop(); dialogs.delete(close); onClose && onClose();
     scrim.style.pointerEvents = 'none';
     animate(box, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(10px) scale(0.96)' }], { duration: 180, easing: SMOOTH, fill: 'forwards' });
     animate(scrim, [{ opacity: 1 }, { opacity: 0 }], { duration: 200, easing: SMOOTH, fill: 'forwards' }).then(() => { scrim.remove(); back && back.focus && back.focus({ preventScroll: true }); });
   };
-  const pop = pushEsc(close);
+  const pop = pushEsc(close); dialogs.add(close);
   const acts = box.querySelector('.acts');
   actions.forEach(a => {
     const b = el(html`<button class="b ${a.kind || ''}">${a.label}</button>`);
@@ -133,22 +137,20 @@ export function confirm({ title, text, ok = 'Confirm', danger, ic = 'info', tint
   return new Promise(res => dialog({
     title, text, ic, tint: tint || (danger ? '' : 't-app'),
     actions: [{ label: 'Cancel', run: () => res(false) }, { label: ok, kind: danger ? 'danger' : 'pri', run: () => res(true) }],
+    onClose: () => res(false),   // Esc / clicked off = Cancel (no effect once a button has answered)
   }));
 }
 export function prompt({ title, text, value = '', ok = 'Save', ic = 'pencil', placeholder = '', select }) {
   return new Promise(res => {
-    let settled = false;
-    const { root } = dialog({
+    dialog({
       title, text, ic,
       body: html`<input class="in" value="${value}" placeholder="${placeholder}" spellcheck="false" />`,
-      actions: [{ label: 'Cancel', run: () => { settled = true; res(null); } }, { label: ok, kind: 'pri', run: (_c, r) => { const v = r.querySelector('input').value.trim(); if (!v) return false; settled = true; res(v); } }],
+      actions: [{ label: 'Cancel', run: () => res(null) }, { label: ok, kind: 'pri', run: (_c, r) => { const v = r.querySelector('input').value.trim(); if (!v) return false; res(v); } }],
+      onClose: () => res(null),
       onMount: (r, close) => {
         const inp = r.querySelector('input');
         inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); r.querySelector('.acts .pri').click(); } });
         setTimeout(() => { inp.focus(); if (select) inp.setSelectionRange(0, select === 'base' ? (value.lastIndexOf('.') > 0 ? value.lastIndexOf('.') : value.length) : value.length); }, 40);
-        // resolve null if dismissed by Esc / scrim
-        const obs = new MutationObserver(() => { if (!r.isConnected) { obs.disconnect(); if (!settled) res(null); } });
-        obs.observe(document.body, { childList: true });
       },
     });
   });

@@ -26,7 +26,7 @@ export function renderTools(stage, r) {
   if (tool === 'series') return paintMaker();
   paintHub();
 }
-export function leaveTools() { if (T && T.off) T.off(); T = null; }
+export function leaveTools() { flush(); if (T && T.off) T.off(); T = null; }
 
 /* ---------- hub ---------- */
 async function paintHub() {
@@ -114,6 +114,7 @@ let E = null;   // the series being edited: { id|null, name, description, episod
 async function paintMaker() {
   const { stage } = T, want = T.arg;
   stage.innerHTML = '<div class="page"><div class="empty"><span class="spin"></span></div></div>';
+  await saving;   // the series just left may still be saving
   try { await loadSeries(); } catch (e) { stage.innerHTML = html`<div class="page"><div class="empty"><b>Couldn’t load your series</b><span>${e.message}</span></div></div>`.s; return; }
   if (!T || T.stage !== stage) return;
   if (want === 'new' || (!want && !SER.list.length)) E = { id: null, name: '', description: '', episodes: [], extra: new Set([1]), status: '' };
@@ -203,20 +204,24 @@ function wireEditor(box) {
     }
   };
 }
-const autosave = debounce(() => save(), 700);
+let dirty = false, saving = null;
+const autosave = debounce(() => flush(), 700);
+/* save what's unsaved, now: on the timer, and before moving to another page or series */
+function flush() { if (dirty) saving = save(); }
 function changed(repaint) {
   if (repaint) paintEditor();
   if (!E.id) return;
-  E.status = 'Unsaved…'; const st = T && T.stage.querySelector('[data-st]'); if (st) st.textContent = E.status;
+  dirty = true; E.status = 'Unsaved…'; const st = T && T.stage.querySelector('[data-st]'); if (st) st.textContent = E.status;
   autosave();
 }
 async function save() {
   if (!E || !E.id) return;
+  dirty = false;
   const id = E.id;
   if (!E.name.trim()) { setStatus('Needs a name'); return; }
   setStatus('Saving…');
   try { await updateSeries(id, { name: E.name, description: E.description, episodes: E.episodes }); if (E && E.id === id) { setStatus('Saved'); paintSideList(); } }
-  catch (e) { setStatus('Not saved — ' + e.message); }
+  catch (e) { if (T && E && E.id === id) setStatus('Not saved — ' + e.message); else toast('Series not saved — ' + e.message, { bad: true }); }
 }
 function setStatus(s) { if (!E) return; E.status = s; const st = T && T.stage.querySelector('[data-st]'); if (st) st.textContent = s; }
 async function create() {
@@ -229,6 +234,7 @@ async function create() {
 }
 async function remove() {
   if (!(await confirm({ title: `Delete ${E.name || 'this series'}?`, text: 'The series goes away; the videos themselves stay in your Database.', ok: 'Delete series', danger: true, ic: 'trash' }))) return;
+  dirty = false;
   try { await deleteSeries(E.id); toast('Series deleted', { ic: 'trash' }); location.hash = '#/tools/series' + (SER.list[0] ? '/' + SER.list[0].id : '/new'); }
   catch (e) { toast(e.message, { bad: true }); }
 }

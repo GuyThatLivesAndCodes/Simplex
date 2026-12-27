@@ -32,6 +32,7 @@ const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const crypto = require('crypto');
+const net = require('net');
 const os = require('os');
 const { EventEmitter } = require('events');
 const { pipeline, Transform } = require('stream');
@@ -143,6 +144,10 @@ async function prepareUserKeys(account, password) {
     const recoveryCode = vault.makeRecoveryCode();
     const rcSalt = crypto.randomBytes(16);
     const rcKek = await vault.deriveKek(vault.normRecoveryCode(recoveryCode), rcSalt, MASTER_KEY, id);
+    // two first sign-ins at once (two tabs, phone + laptop): the one that finished first has
+    // enrolled by now. Its key stays - replacing it would make what it wrote unreadable.
+    const fresh = sysStmt.getAcct.get(id);
+    if (fresh && fresh.key_enrolled) return prepareUserKeys(fresh, password);
     persistEnrollment(id, kekSalt, vault.wrapKey(kek, udk), rcSalt, vault.wrapKey(rcKek, udk),
       vault.encText(recoveryCode, rcViewKeys(udk)));
     cacheUdk(id, udk);
@@ -1910,7 +1915,7 @@ function rowToApi(row, store, includeContent = false, pb = null) {
     out.iconUrl = `/api/files/${row.id}/icon`;
   }
   delete out.hasBlob; delete out.storedExt; delete out.hasCover; delete out.coverExt; delete out.hasPoster;
-  delete out.hasIcon; delete out.iconExt;
+  delete out.hasIcon; delete out.iconExt; delete out.fp;
   // key generation: the client badges kv=1 items as "Legacy" and gates
   // edit/download behind re-encryption. Folders carry no blob — omit.
   if (row.type === 'folder') delete out.kv; else out.kv = row.kv || 1;
@@ -1982,6 +1987,8 @@ function mimeFor(ext) {
     mp4: 'video/mp4', webm: 'video/webm', mkv: 'video/x-matroska', mov: 'video/quicktime',
     mp3: 'audio/mpeg', flac: 'audio/flac', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg',
     jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
+    avif: 'image/avif', apng: 'image/apng', jfif: 'image/jpeg', m4v: 'video/mp4', ogv: 'video/ogg',
+    aac: 'audio/aac', opus: 'audio/ogg', oga: 'audio/ogg', weba: 'audio/webm', pdf: 'application/pdf',
     ico: 'image/x-icon', tif: 'image/tiff', tiff: 'image/tiff', exr: 'image/x-exr', bmp: 'image/bmp',
   })[ext] || 'application/octet-stream';
 }
@@ -2193,7 +2200,7 @@ async function _streamEncryptedImpl(req, res, store, row, kind) {
       start = m[1] === '' ? null : parseInt(m[1], 10);
       end = m[2] === '' ? null : parseInt(m[2], 10);
       if (start === null && end === null) { res.setHeader('Content-Range', `bytes */${total}`); return res.status(416).end(); }
-      if (start === null) { start = total - end; end = total - 1; }
+      if (start === null) { start = end > 0 ? Math.max(0, total - end) : total; end = total - 1; }   // the last N bytes; all of it when N is larger
       if (end === null) end = total - 1;
       end = Math.min(end, total - 1);
       if (isNaN(start) || isNaN(end) || start > end || start < 0 || start >= total) {
@@ -2458,8 +2465,16 @@ function requireTos(req, res, next) {
    APP
    ============================================================ */
 const app = express();
+// Express matches paths case-insensitively by default, but the sign-in gate below compares
+// them as written: /API/tools reached its handler without ever passing the gate.
+app.set('case sensitive routing', true);
 app.set('trust proxy', true);                 // honor CF / proxy x-forwarded-* (secure cookies, real client IP)
-app.use(express.json({ limit: '5mb' }));
+/* These routes store whole documents and allow more than the 5 MB default. The global
+   parser runs first, so without this skip it refuses their bodies before the route's
+   own, larger limit is ever reached. */
+const BIG_JSON = /^\/api\/(networks|neural\/compute|visual\/projects|ai\/chats)(\/|$)/;
+const smallJson = express.json({ limit: '5mb' });
+app.use((req, res, next) => (BIG_JSON.test(req.path) ? next() : smallJson(req, res, next)));
 
 /* per-request slow-request log + busy-socket marking (ALWAYS ON). */
 app.use((req, res, next) => {
@@ -2615,12 +2630,13 @@ function isPublicApi(req) {
    endpoint self-gates (only its save/replace outputs add bytes). */
 function needsTos(req) {
   if (req.method !== 'POST') return false;
-  return req.path === '/api/files'          // single-shot upload
-      || req.path === '/api/uploads/init'   // chunked upload start
-      || req.path === '/api/files/doc';     // new text document
+  const p = req.path.replace(/\/+$/, '');   // a trailing slash reaches the same route
+  return p === '/api/files'          // single-shot upload
+      || p === '/api/uploads/init'   // chunked upload start
+      || p === '/api/files/doc';     // new text document
 }
 app.use((req, res, next) => {
-  if (!req.path.startsWith('/api/')) return next();
+  if (!/^\/api(\/|$)/i.test(req.path)) return next();
   if (isPublicApi(req)) return next();
   return requireAuth(req, res, () => {
     if (needsTos(req)) return requireTos(req, res, next);
@@ -2647,7 +2663,28 @@ app.use((req, res, next) => {
    strike count) survive a restart. A successful sign-in clears the row entirely,
    so a legitimate user who occasionally fumbles a password isn't marched toward a
    long ban over time. */
-function clientIp(req) { return req.ip || req.socket.remoteAddress || 'unknown'; }
+/* The address bans and trusted devices are keyed to. Forwarding headers count only when
+   the connection itself comes from our proxy (the tunnel on this machine or network, or
+   a Cloudflare edge). req.ip can't be used: it is the LEFTMOST X-Forwarded-For entry,
+   which the client writes itself, so a made-up header dodged every ban. */
+const PROXY_NETS = new net.BlockList();
+for (const [a, n] of [['127.0.0.0', 8], ['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16],
+  // https://www.cloudflare.com/ips/
+  ['173.245.48.0', 20], ['103.21.244.0', 22], ['103.22.200.0', 22], ['103.31.4.0', 22], ['141.101.64.0', 18],
+  ['108.162.192.0', 18], ['190.93.240.0', 20], ['188.114.96.0', 20], ['197.234.240.0', 22], ['198.41.128.0', 17],
+  ['162.158.0.0', 15], ['104.16.0.0', 13], ['104.24.0.0', 14], ['172.64.0.0', 13], ['131.0.72.0', 22]]) PROXY_NETS.addSubnet(a, n, 'ipv4');
+for (const [a, n] of [['::1', 128], ['fc00::', 7], ['fe80::', 10],
+  ['2400:cb00::', 32], ['2606:4700::', 32], ['2803:f800::', 32], ['2405:b500::', 32], ['2405:8100::', 32], ['2a06:98c0::', 29], ['2c0f:f248::', 32]]) PROXY_NETS.addSubnet(a, n, 'ipv6');
+function clientIp(req) {
+  const peer = req.socket.remoteAddress || 'unknown';
+  const bare = peer.replace(/^::ffff:/i, '').replace(/%.*$/, '');
+  const fam = net.isIP(bare);
+  if (!fam || !PROXY_NETS.check(bare, fam === 6 ? 'ipv6' : 'ipv4')) return peer;
+  const cf = String(req.headers['cf-connecting-ip'] || '').trim();
+  if (net.isIP(cf)) return cf;
+  const last = String(req.headers['x-forwarded-for'] || '').split(',').pop().trim();   // the entry our proxy added
+  return net.isIP(last) ? last : peer;
+}
 /* How did this request reach us? Cloudflare adds `cf-connecting-ip` on every
    proxied request, so its presence means the client came in over the safe domain
    (TLS, but a ~100MB/request cap). Its absence means a direct connection (LAN IP /
@@ -2799,8 +2836,6 @@ app.post('/api/login', async (req, res) => {
     // identical response regardless of tier/outcome — no username enumeration
     return res.status(401).json({ ok: false, error: 'invalid username or password' });
   }
-  clearIpBan(ip);   // success wipes fails + escalation strikes for this IP
-
   // grade the password NOW — this is the only step that sees the plaintext.
   // The verdict rides along (through the 2FA ticket if needed) so the client
   // can raise the forced-change wall after the sign-in completes.
@@ -2819,9 +2854,12 @@ app.post('/api/login', async (req, res) => {
   // password alone doesn't get a session — the client must present a code.
   if (account.totp_secret && !ipsSys.get.get(account.id, ip)) {
     const tk = 'l' + crypto.randomBytes(16).toString('hex');
+    // fails + strikes stay on record until the code is right too: clearing them here let
+    // someone who has the password guess codes forever
     pending2fa.set(tk, { accountId: account.id, ip, expires: Date.now() + 5 * 60_000, tries: 0, pwWeak, keyInfo });
     return res.json({ ok: true, need2fa: true, tk });
   }
+  clearIpBan(ip);   // success wipes fails + escalation strikes for this IP
   finishLogin(req, res, account, ip, pwWeak, keyInfo);
 });
 
@@ -2879,6 +2917,7 @@ app.post('/api/login/2fa', (req, res) => {
   pending2fa.delete(tk);
   // the weak-password verdict and key state were computed at step 1 (the only
   // step that saw the plaintext) and stored on the ticket — pass them through.
+  clearIpBan(ip);
   finishLogin(req, res, account, ip, p.pwWeak, p.keyInfo);
 });
 
@@ -3294,6 +3333,7 @@ app.get('/api/poll', requireAuth, (req, res) => {
 });
 
 /* self-service: change own display / password */
+const PREFS_MAX = 16000;   // characters of settings JSON per account
 app.patch('/api/accounts/me', requireAuth, (req, res) => {
   const b = req.body || {};
   const fields = [], vals = {};
@@ -3322,7 +3362,8 @@ app.patch('/api/accounts/me', requireAuth, (req, res) => {
     try { existing = req.account.prefs ? JSON.parse(req.account.prefs) : {}; } catch (e) { existing = {}; }
     const merged = { ...existing, ...b.prefs };
     const json = JSON.stringify(merged);
-    if (json.length <= 4000) { fields.push('prefs = @prefs'); vals.prefs = json; }
+    if (json.length > PREFS_MAX) return res.status(413).json({ error: 'your settings are too large to save' });
+    fields.push('prefs = @prefs'); vals.prefs = json;
   }
   if (fields.length) { vals.id = req.accountId; sys.prepare(`UPDATE accounts SET ${buildSetClause('accounts', fields)} WHERE id = @id`).run(vals); bumpAccounts(); }
   res.json({ ok: true, account: acctToApi(sysStmt.getAcct.get(req.accountId)) });
@@ -3345,11 +3386,8 @@ app.post('/api/tos/accept', requireAuth, (req, res) => {
   try { prefs = acct && acct.prefs ? JSON.parse(acct.prefs) : {}; } catch (e) { prefs = {}; }
   prefs.tosVersion = tosVersion();
   prefs.tosAcceptedAt = Date.now();
-  const json = JSON.stringify(prefs);
-  if (json.length <= 4000) {
-    sys.prepare('UPDATE accounts SET prefs = @prefs WHERE id = @id').run({ prefs: json, id: req.accountId });
-    bumpAccounts();
-  }
+  sys.prepare('UPDATE accounts SET prefs = @prefs WHERE id = @id').run({ prefs: JSON.stringify(prefs), id: req.accountId });
+  bumpAccounts();
   res.json({ ok: true, accepted: true, version: tosVersion(), account: acctToApi(sysStmt.getAcct.get(req.accountId)) });
 });
 
@@ -4082,7 +4120,7 @@ function seriesCleanEpisodes(store, list) {
     const id = String((e && e.fileId) || ''), row = id && store.getById(id);
     if (!row || row.type !== 'video' || seen.has(id)) continue;
     seen.add(id);
-    const season = Math.max(0, Math.min(999, parseInt(e.season, 10) || 1));   // 0 = specials
+    const season = Math.max(0, Math.min(999, Number.isFinite(parseInt(e.season, 10)) ? parseInt(e.season, 10) : 1));   // 0 = specials
     const episode = Math.max(1, Math.min(9999, parseInt(e.episode, 10) || 1));
     out.push({ fileId: id, season, episode, title: String(e.title || '').trim().slice(0, 200) });
   }
@@ -5367,7 +5405,7 @@ app.post('/api/files/:id/replace', upload.single('file'), async (req, res) => {
   try { await vault.encryptBlob(req.file.path, store.blobPath(row), store.keys); }
   catch (e) { try { fs.unlinkSync(req.file.path); } catch (_) {} return res.status(500).json({ error: 'store failed' }); }
   try { await fsp.unlink(req.file.path); } catch (e) {}
-  store.db.prepare('UPDATE files SET hasBlob = 1, content = NULL, size = ?, date = ?, hasPoster = 0 WHERE id = ?').run(req.file.size, Date.now(), row.id);
+  store.db.prepare('UPDATE files SET hasBlob = 1, content = NULL, size = ?, date = ?, hasPoster = 0, hasIcon = 0, fp = NULL WHERE id = ?').run(req.file.size, Date.now(), row.id);
   if (store.keys.v2) store.setKv(row.id, 2);   // blob fully rewritten under v2
   store.bump();
   invalidatePollCache(req.accountId);
@@ -5427,7 +5465,9 @@ app.patch('/api/files/:id', (req, res) => {
   }
   if (b.locked !== undefined) set('locked', b.locked ? 1 : 0);
   if (b.lockSpec !== undefined) set('lockSpec', b.lockSpec == null ? null : vault.encText(String(b.lockSpec), store.keys));
-  if (b.size !== undefined) set('size', b.size);
+  // the size of edited text is measured here; one sent by the client counts only on its own
+  if (typeof b.content === 'string' && !row.locked && !b.locked) set('size', Buffer.byteLength(b.content, 'utf8'));
+  else if (Number.isFinite(b.size) && b.size >= 0) set('size', Math.floor(b.size));
   if (b.date !== undefined) set('date', b.date);
   // tags: validated id-array via the store helper below (kept separate so the
   // generic column setter doesn't have to know about the dictionary).
@@ -5476,6 +5516,15 @@ app.put('/api/files/:id/tags', (req, res) => {
 
 /* ---------- trash / restore / delete (cascade) ---------- */
 function cascade(store, id) { const row = store.getById(id); return [id, ...(row && row.type === 'folder' ? store.descendantIds(id) : [])]; }
+/* Delete rows for good, blobs included. A live item left in a deleted folder (an upload that
+   finished after its folder was trashed) moves to the top level instead of being lost. */
+function destroyRows(store, ids) {
+  const orphan = store.db.prepare('UPDATE files SET parent = NULL WHERE parent = ?');
+  store.db.transaction((arr) => {
+    for (const i of arr) { const r = store.getById(i); if (r) { store.unlinkBlob(r); store.unlinkCover(r); store.st.del.run(i); sysStmt.delSharesForFile.run(store.id, i); store.suggestionDelete(i); store.pbDelete(i); } }
+    for (const i of arr) orphan.run(i);
+  })(ids);
+}
 app.post('/api/files/:id/trash', (req, res) => {
   const store = req.store; if (!store.getById(req.params.id)) return res.status(404).json({ error: 'not found' });
   const ids = cascade(store, req.params.id);
@@ -5488,6 +5537,16 @@ app.post('/api/files/:id/trash', (req, res) => {
 app.post('/api/files/:id/restore', (req, res) => {
   const store = req.store; if (!store.getById(req.params.id)) return res.status(404).json({ error: 'not found' });
   const ids = cascade(store, req.params.id);
+  // a folder this sits in may be in the Trash as well: bring back that folder (not the rest
+  // of its contents), or the restored item would be live but in no folder you can open
+  const seen = new Set(ids);
+  for (let cur = store.getById(req.params.id); cur && cur.parent != null && !seen.has(cur.parent);) {
+    const up = store.getById(cur.parent);
+    if (!up) { store.db.prepare('UPDATE files SET parent = NULL WHERE id = ?').run(cur.id); break; }
+    seen.add(up.id);
+    if (up.trashed) ids.push(up.id);
+    cur = up;
+  }
   const stmt = store.db.prepare('UPDATE files SET trashed = 0 WHERE id = ?');
   store.db.transaction((a) => a.forEach(i => stmt.run(i)))(ids);
   store.bump();
@@ -5496,25 +5555,21 @@ app.post('/api/files/:id/restore', (req, res) => {
 });
 app.delete('/api/files/:id', (req, res) => {
   const store = req.store; if (!store.getById(req.params.id)) return res.status(404).json({ error: 'not found' });
-  const ids = cascade(store, req.params.id);
-  store.db.transaction((arr) => {
-    for (const i of arr) { const r = store.getById(i); if (r) { store.unlinkBlob(r); store.unlinkCover(r); store.st.del.run(i); sysStmt.delSharesForFile.run(store.id, i); store.suggestionDelete(i); store.pbDelete(i); } }
-  })(ids);
+  const root = store.getById(req.params.id);
+  // deleting something from the Trash never takes a live item with it (see destroyRows)
+  const ids = root.trashed ? cascade(store, root.id).filter(i => { const r = store.getById(i); return r && r.trashed; }) : cascade(store, root.id);
+  destroyRows(store, ids);
   store.bump();
   invalidatePollCache(req.accountId);
   res.json({ ok: true, ids });
 });
 app.post('/api/trash/empty', (req, res) => {
   const store = req.store;
-  const trashedRows = store.db.prepare('SELECT id FROM files WHERE trashed = 1').all();
-  const kill = new Set();
-  for (const r of trashedRows) { kill.add(r.id); for (const d of store.descendantIds(r.id)) kill.add(d); }
-  store.db.transaction((arr) => {
-    for (const i of arr) { const r = store.getById(i); if (r) { store.unlinkBlob(r); store.unlinkCover(r); store.st.del.run(i); sysStmt.delSharesForFile.run(store.id, i); store.suggestionDelete(i); store.pbDelete(i); } }
-  })([...kill]);
+  const kill = store.db.prepare('SELECT id FROM files WHERE trashed = 1').all().map(r => r.id);
+  destroyRows(store, kill);
   store.bump();
   invalidatePollCache(req.accountId);
-  res.json({ ok: true, count: kill.size });
+  res.json({ ok: true, count: kill.length });
 });
 
 /* ---------- move (batch, cycle-checked) ---------- */
@@ -5555,7 +5610,10 @@ app.post('/api/files/:id/copy', async (req, res) => {
   if (dest !== null && src.type === 'folder' && isInSubtree(store, dest, src.id)) return res.status(400).json({ error: 'cannot copy a folder into itself' });
 
   let addBytes = src.type === 'folder' ? 0 : (src.size || 0);
-  for (const d of store.descendantIds(src.id)) { const dr = store.getById(d); if (dr && dr.type !== 'folder') addBytes += dr.size || 0; }
+  // what's in the Trash stays there: a copied folder must not bring it back
+  const kids = id => store.st.childRows.all(id).filter(k => src.trashed || !k.trashed);
+  const sumKids = id => { for (const k of kids(id)) { if (k.type === 'folder') sumKids(k.id); else addBytes += k.size || 0; } };
+  if (src.type === 'folder') sumKids(src.id);
   if (store.usedBytes() + addBytes > req.account.quota_bytes) return limitError(res, store, req.account.quota_bytes);
 
   // 1) Flatten the subtree into a plan (cheap, in-memory): each item carries its
@@ -5566,7 +5624,7 @@ app.post('/api/files/:id/copy', async (req, res) => {
     const newId = uid();
     const nameVal = newName != null ? vault.encText(newName, store.keys) : node.name;
     plan.push({ node, newId, parent, nameVal });
-    if (node.type === 'folder') for (const kid of store.st.childRows.all(node.id)) enqueue(kid, newId, null);
+    if (node.type === 'folder') for (const kid of kids(node.id)) enqueue(kid, newId, null);
     return newId;
   };
   enqueue(src, dest, topName);
@@ -5574,12 +5632,18 @@ app.post('/api/files/:id/copy', async (req, res) => {
   // 2) Copy blobs/covers asynchronously (non-blocking disk I/O), in parallel-ish
   //    small waves so we neither block the loop nor open thousands of fds at once.
   const COPY_IO_PARALLEL = 8;
+  let copyFailed = null;
   for (let i = 0; i < plan.length; i += COPY_IO_PARALLEL) {
     const wave = plan.slice(i, i + COPY_IO_PARALLEL).map(async ({ node, newId }) => {
-      if (node.hasBlob) { const from = store.blobPath(node); try { await fsp.copyFile(from, store.blobPath({ id: newId })); } catch (e) {} }
+      if (node.hasBlob) { const from = store.blobPath(node); try { await fsp.copyFile(from, store.blobPath({ id: newId })); } catch (e) { if (e.code !== 'ENOENT') copyFailed = e; } }   // ENOENT: the original has no bytes either
       if (node.hasCover) { const from = store.coverPath(node); try { await fsp.copyFile(from, store.coverPath({ id: newId })); } catch (e) {} }
     });
     await Promise.all(wave);   // awaiting yields the loop -> /api/health stays responsive
+    if (copyFailed) {   // disk full: say so instead of making rows with nothing behind them
+      console.error('[simplex] copy failed', copyFailed.message);
+      for (const { newId } of plan) { store.unlinkBlob({ id: newId }); store.unlinkCover({ id: newId }); }
+      return res.status(500).json({ error: 'the copy could not be written — nothing was copied' });
+    }
   }
 
   // 3) Insert rows in small batched transactions, yielding between batches.
@@ -5592,6 +5656,7 @@ app.post('/api/files/:id/copy', async (req, res) => {
         w: node.w, h: node.h, artist: node.artist, album: node.album,
         hasBlob: node.hasBlob, storedExt: node.storedExt, hasCover: node.hasCover, coverExt: node.coverExt,
         tags: node.tags,   // carry tags onto the copy
+        locked: node.locked, lockSpec: node.lockSpec,   // a locked file's bytes are sealed: without these the copy can't be opened
         kv: node.kv || 1,  // a byte-for-byte copy keeps the SOURCE's key generation
       });
       created.push(rowToApi(store.getById(newId), store));
@@ -7104,9 +7169,10 @@ app.post('/api/ai/chat', async (req, res) => {
       });
       if (!r.ok) throw new Error(`xAI ${r.status}: ${(await r.text().catch(() => '')).slice(0, 200)}`);
       let buf = '';
+      const dec = new TextDecoder();   // stateful: a character can be split between two chunks
       for await (const chunk of r.body) {
         if (closed) break;
-        buf += Buffer.from(chunk).toString('utf8');
+        buf += dec.decode(chunk, { stream: true });
         const lines = buf.split('\n'); buf = lines.pop() ?? '';
         for (const line of lines) {
           const data = line.replace(/^data: ?/, '').trim();
@@ -7474,12 +7540,12 @@ app.post('/api/ai/lab/generate', async (req, res) => {
 /* per-account saved conversations (encrypted) */
 app.get('/api/ai/chats', (req, res) => res.json(req.store.chatsList()));
 app.get('/api/ai/chats/:id', (req, res) => { const ch = req.store.chatGet(req.params.id); if (!ch) return res.status(404).json({ error: 'not found' }); res.json(ch); });
-app.post('/api/ai/chats', (req, res) => {
+app.post('/api/ai/chats', netJson, (req, res) => {
   const b = req.body || {};
   const ch = req.store.chatCreate({ title: String(b.title || 'New chat').slice(0, 200), model: b.model || null, messages: Array.isArray(b.messages) ? b.messages : [] });
   req.store.bump(); res.json(ch);
 });
-app.patch('/api/ai/chats/:id', (req, res) => {
+app.patch('/api/ai/chats/:id', netJson, (req, res) => {
   const b = req.body || {}, patch = {};
   if (b.title !== undefined) patch.title = String(b.title).slice(0, 200);
   if (b.model !== undefined) patch.model = b.model;
@@ -11717,6 +11783,7 @@ app.get('/api/shares/:token', (req, res) => {
     if (out.url) out.url = `/api/shares/${req.params.token}/files/${id}/raw`;
     if (out.coverUrl) out.coverUrl = `/api/shares/${req.params.token}/files/${id}/cover`;
     if (id === scope.root.id) out.parent = null;
+    delete out.resume;   // where the OWNER stopped watching is not part of the share
     return out;
   });
   res.json({ root: { id: scope.root.id, name: scope.store.decName(scope.root), type: scope.root.type }, allowDownload: !!scope.share.allow_download, items });
@@ -11892,7 +11959,7 @@ app.get('/s/:token', (req, res) => {
   // inject OG tags + a descriptive <title> right after <head>
   const html = oldHtml(res.locals.cspNonce).replace(
     /<title>.*?<\/title>/i,
-    `<title>${htmlAttr(name)} · SIMPLEX</title>\n${head}`
+    () => `<title>${htmlAttr(name)} · SIMPLEX</title>\n${head}`   // a function: "$&" in a file name is not a pattern
   );
   res.type('html').send(html);
 });

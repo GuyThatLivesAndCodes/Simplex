@@ -2,9 +2,9 @@
    (top bar + stage + dock), hash routing, home, settings and the ⌘K palette. */
 import { html, raw, el, icon, esc, fmtSize, plural, lsGet, lsSet, animate, SPRING, debounce, $$ } from './lib.js';
 import * as store from './store.js';
-import { toast, dialog, palette, sheet, closeSheet, overlayOpen } from './ui.js';
+import { toast, dialog, palette, sheet, closeSheet, closeOverlays, overlayOpen } from './ui.js';
 import * as files from './files.js';
-import { viewerOpen, openViewer } from './viewer.js';
+import { viewerOpen, viewerDirty, openViewer, closeViewer } from './viewer.js';
 import { pickAndUpload, wireDropzone } from './upload.js';
 import { UI_KEY, APPS, visibleApps, lockedApp, openClassic } from './classic.js';
 import * as prefs from './prefs.js';
@@ -17,7 +17,7 @@ import { renderTools, leaveTools } from './tools.js';
 import { renderSeries, leaveSeries } from './series.js';
 import { itemMenuItems } from './files.js';
 import { menu } from './ui.js';
-import { toggle as toggleActivity } from './tasks.js';
+import { toggle as toggleActivity, allowLeave } from './tasks.js';
 import * as passkeys from './passkeys.js';
 
 const root = document.getElementById('root');
@@ -28,8 +28,20 @@ async function boot() {
   if (lsGet(UI_KEY) !== 'next') lsSet(UI_KEY, 'next');
   perf.detect();   // low-power graphics get light effects before the first heavy frame
   try { await store.loadMe(); prefs.adoptFromAccount(store.S.account); startApp(); }
-  catch (e) { if (e.status === 401) showLogin(); else showFatal(e); }
+  catch (e) { if (e.status === 401) showLogin(carry(NOTE)); else showFatal(e); return; }
+  if (carry(STEP)) passwordStep();
 }
+/* one message carried over a reload (this tab only) */
+const NOTE = 'nx.note', STEP = 'nx.step';
+function carry(k, v) {
+  try {
+    if (v !== undefined) return sessionStorage.setItem(k, v);
+    const was = sessionStorage.getItem(k); sessionStorage.removeItem(k); return was;
+  } catch (e) { return null; }
+}
+/* Start the page over. Files, chats, AI memory and series live in module state all over
+   the interface; a reload is the one way to be sure none of it reaches the next person. */
+function restart() { allowLeave(); location.reload(); }
 function showFatal(e) {
   root.innerHTML = html`<div class="auth"><div class="auth-card"><div class="orb"></div><h1>Can’t reach Simplex</h1><p class="lead">${e.message || 'The server didn’t answer.'}</p>
     <div style="display:flex;gap:8px"><button class="b pri" data-retry style="flex:1">Try again</button><button class="b" data-classic>Classic</button></div></div></div>`.s;
@@ -128,23 +140,34 @@ function showLogin(note) {
   }
 }
 async function afterLogin(r) {
+  // steps the new interface doesn't handle yet happen in classic
+  if (r.keys && r.keys.locked) return showLocked();   // nothing can load until this is done, so don't start the app
+  if (lastUser && r.account.id !== lastUser) { if (r.pwWeak) carry(STEP, '1'); return restart(); }   // someone else signed in after a session ended
   store.S.account = r.account; store.S.used = r.used || 0;
   prefs.adoptFromAccount(r.account);
   const card = root.querySelector('.auth-card');
   if (card) await animate(card, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(1.04)', filter: 'blur(10px)' }], { duration: 360, fill: 'forwards' });
   startApp();
-  // steps the new interface doesn't handle yet happen in classic
-  if (r.pwWeak || (r.keys && r.keys.locked)) {
-    dialog({
-      ic: 'lock', title: 'One more step', text: r.pwWeak ? 'Your password needs to be changed before you continue. That screen is still in the classic interface.' : 'Your encryption keys need to be unlocked. That screen is still in the classic interface.',
-      actions: [{ label: 'Later' }, { label: 'Continue in classic', kind: 'pri', run: () => openClassic('/') }],
-    });
-  }
+  if (r.pwWeak) passwordStep();
+}
+function passwordStep() {
+  dialog({
+    ic: 'lock', title: 'One more step', text: 'Your password needs to be changed before you continue. That screen is still in the classic interface.',
+    actions: [{ label: 'Later' }, { label: 'Continue in classic', kind: 'pri', run: () => openClassic('/') }],
+  });
+}
+function showLocked() {
+  root.innerHTML = html`<main class="auth"><div class="auth-card"><div class="orb"></div><h1>One more step</h1>
+    <p class="lead">Your encryption keys need to be unlocked. That screen is still in the classic interface.</p>
+    <div style="display:flex;gap:8px"><button class="b pri" data-go style="flex:1">Continue in classic</button><button class="b" data-out>Sign out</button></div></div></main>`.s;
+  root.querySelector('[data-go]').onclick = () => openClassic('/');
+  root.querySelector('[data-out]').onclick = async () => { await store.logout(); restart(); };
 }
 
 /* ============================================================ FRAME */
-let stage, dock;
+let stage, dock, lastUser = null;   // lastUser: whose data this page is holding
 function startApp() {
+  lastUser = store.S.account && store.S.account.id;
   root.innerHTML = html`<div id="app">
     <header class="tb">
       <a class="brand" href="#/"><span class="orb"></span><span>Simplex</span></a>
@@ -169,8 +192,12 @@ function startApp() {
     wired = true;
     store.on('account', paintAccount);
     store.on('change', debounce(() => render(true), 80));
-    store.on('signedout', () => { toast('You were signed out', { bad: true }); showLogin('Your session ended — please sign in again.'); });
-    window.addEventListener('nx:signout', async () => { store.stopPolling(); await store.logout(); showLogin('You’re signed out.'); });
+    store.on('signedout', () => {
+      if (viewerOpen() && !viewerDirty()) closeViewer(true);   // unsaved text stays up, so it can still be copied
+      closeOverlays(); leaveAI(); leaveVMs(); leaveTools(); leaveSeries();
+      toast('You were signed out', { bad: true }); showLogin('Your session ended — please sign in again.');
+    });
+    window.addEventListener('nx:signout', async () => { store.stopPolling(); await store.logout(); carry(NOTE, 'You’re signed out.'); restart(); });
     // settings that change what a listing shows re-render it (not the Settings page itself)
     prefs.onPrefs(patch => { if (Object.keys(patch).some(k => ['view', 'showExt', 'foldersFirst', 'homeRecent', 'homeApps', 'openWith'].includes(k)) && parse().name !== 'settings') render(true); });
   }
@@ -222,7 +249,8 @@ function wireDockMagnify() {
 
 /* ============================================================ ROUTER */
 function parse() {
-  const h = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
+  let h = location.hash.replace(/^#\/?/, '');
+  try { h = decodeURIComponent(h); } catch (e) {}   // a stray % ("100%"): use it as typed
   const [name = '', arg = '', ...rest] = h.split('/');
   if (name === 'search') return { name, q: [arg, ...rest].join('/') };
   return { name: name || 'home', arg: arg || null, sub: rest.join('/') || null };
